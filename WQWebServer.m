@@ -257,6 +257,7 @@ static BOOL WQWebReserveSpace(unsigned long long length, unsigned long long rese
     NSMutableSet<NSNumber *> *_clients;      // accepted sockets still being served; guarded by _publishLock
     NSCountedSet<NSString *> *_addresses;    // connections per remote address; guarded by _publishLock
     NSArray<NSString *> *_sharedRoots;       // real paths everything served must lie in
+    BOOL _loopback;                          // bound to 127.0.0.1 for USB/usbmuxd
 }
 
 // The real path of a shared folder (as F_GETPATH reports it), for checking
@@ -338,9 +339,13 @@ static NSString *WQWebRealPath(NSString *path)
 {
     if (_running) return YES;
     NSString *ip = [WQWebServer wifiAddress];
+    BOOL loopback = NO;
     if (!ip) {
-        if (errorText) *errorText = WQLocalized(@"Not connected to Wi-Fi. Connect to a Wi-Fi network (or turn on Personal Hotspot) and try again.");
-        return NO;
+        // No Wi-Fi/Hotspot address: listen on loopback so a USB connection can
+        // reach us through usbmuxd's port forwarding. The PC runs
+        // `pymobiledevice3 usbmux forward <local> <device>` (or iproxy).
+        ip = @"127.0.0.1";
+        loopback = YES;
     }
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -372,6 +377,7 @@ static NSString *WQWebRealPath(NSString *path)
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
     _listenFD = fd;
     _stopped = NO;
+    _loopback = loopback;
     _address = [NSString stringWithFormat:@"http://%@:%d/", ip, ntohs(addr.sin_port)];
     dispatch_queue_t queue = dispatch_queue_create("wq.web.accept", DISPATCH_QUEUE_SERIAL);
     _source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, queue);
@@ -380,7 +386,7 @@ static NSString *WQWebRealPath(NSString *path)
     dispatch_source_set_cancel_handler(_source, ^{ close(fd); });
     dispatch_resume(_source);
     _running = YES;
-    wq_log(@"wifi sharing: serving %@ at %@", _root, _address);
+    wq_log(@"wifi sharing: serving %@ at %@%@", _root, _address, loopback ? @" (USB loopback)" : @"");
     return YES;
 }
 
@@ -1413,7 +1419,9 @@ static NSString *WQWebTone(WQWebItem *item)
     };
     NSString *error = nil;
     _problem = [_server start:&error] ? nil : (error ?: WQLocalized(@"Sharing could not start."));
-    _qr = _server.running ? [self qrFor:_server.address] : nil;
+    // A QR code to 127.0.0.1 is useless: the PC has to reach that port through
+    // usbmuxd, not by pointing a phone at it.
+    _qr = (_server.running && !_server.loopback) ? [self qrFor:_server.address] : nil;
     UIApplication.sharedApplication.idleTimerDisabled = _server.running;   // a sleeping iPhone stops serving
     [self.tableView reloadData];
 }
@@ -1482,11 +1490,20 @@ static NSString *WQWebTone(WQWebItem *item)
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
     if (section != 2) return nil;
-    NSString *text = [NSString stringWithFormat:@"%@ %@",
-        WQLocalized(@"Open the address in a browser on a computer or phone on the same Wi-Fi and sign in with the user and password. Files can be opened and downloaded. Sharing stops when you close this screen or leave WQ Files."),
+    NSString *text;
+    if (_server.loopback) {
+        NSURL *url = [NSURL URLWithString:_server.address ?: @""];
+        NSString *devicePort = url.port ? url.port.stringValue : @"8080";
+        text = [NSString stringWithFormat:WQLocalized(@"USB mode: on the computer, run `pymobiledevice3 usbmux forward 8080 %@` (or `iproxy 8080 %@`), then open the address above. Sharing stops when you close this screen or leave WQ Files."), devicePort, devicePort];
+    } else {
+        text = WQLocalized(@"Open the address in a browser on a computer or phone on the same Wi-Fi and sign in with the user and password. Files can be opened and downloaded. Sharing stops when you close this screen or leave WQ Files.");
+    }
+    text = [text stringByAppendingFormat:@" %@",
         WQLocalized(wq_sharing_password() ? @"The password is the one set in Settings → Sharing Password."
                                           : @"The password changes each time; set a fixed one in Settings → Sharing Password.")];
-    text = [text stringByAppendingFormat:@"\n\n%@", WQLocalized(@"The connection is not encrypted: others on the same network can read the password and the files. Share only on a network you trust.")];
+    text = [text stringByAppendingFormat:@"\n\n%@", WQLocalized(_server.loopback
+        ? @"The connection is not encrypted: use it only over the USB cable and a computer you trust."
+        : @"The connection is not encrypted: others on the same network can read the password and the files. Share only on a network you trust.")];
     if (_uploadable) text = [text stringByAppendingFormat:@"\n\n%@", _allowUploads && _replaceExisting
         ? WQLocalized(@"Allow Uploads: the browser can add files to this folder and its subfolders. Replace Existing Files is on: an upload replaces the file with the same name, and the old file is kept in File Backups. Folders are never replaced, and nothing is deleted.")
         : WQLocalized(@"Allow Uploads: the browser can add files to this folder and its subfolders. Nothing is overwritten or deleted: a file whose name is taken is saved as “name 2”.")];
@@ -1509,7 +1526,10 @@ static NSString *WQWebTone(WQWebItem *item)
         status.numberOfLines = 0;
         status.textAlignment = NSTextAlignmentCenter;
         BOOL on = _server.running;
-        status.text = on ? WQLocalizedFormat(@"Sharing “%@” on Wi-Fi", _folderTitle) : (_problem ?: WQLocalized(@"Not sharing"));
+        status.text = on
+            ? (_server.loopback ? WQLocalizedFormat(@"Sharing “%@” over USB", _folderTitle)
+                                : WQLocalizedFormat(@"Sharing “%@” on Wi-Fi", _folderTitle))
+            : (_problem ?: WQLocalized(@"Not sharing"));
         status.textColor = on ? UIColor.systemGreenColor : UIColor.secondaryLabelColor;
         [stack addArrangedSubview:status];
         if (on) {

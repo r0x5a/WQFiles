@@ -5,9 +5,10 @@
 //  Wi-Fi sharing (issue #30): a small read-only web server for one folder.
 //  A browser on the same Wi-Fi lists the folder, opens and downloads files and
 //  downloads folders as ZIP, and (when switched on) uploads files. Password
-//  protected (HTTP Basic, a new random password each start), bound to the
-//  Wi-Fi address only; nothing is ever overwritten or deleted. The page
-//  follows the app's design settings.
+//  protected (HTTP Basic, a new random password each start); normally bound to
+//  the Wi-Fi address, or to 127.0.0.1 for USB/usbmuxd when there is no
+//  Wi-Fi/Hotspot. Nothing is ever overwritten or deleted. The page follows
+//  the app's design settings.
 //
 
 #import <UIKit/UIKit.h>
@@ -26,12 +27,17 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithRoot:(NSString *)root title:(NSString *)title
                  rootEntries:(nullable NSArray<WQWebEntry *> *)entries NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
-// Binds to the Wi-Fi address (port 8080 or the next free one) and starts
-// accepting. NO with a reason when there is no Wi-Fi or the port can't open.
+// Binds to the Wi-Fi/Hotspot address (port 8080 or the next free one) and
+// starts accepting. When there is no such address it binds 127.0.0.1, so a PC
+// can reach it over usbmuxd (pymobiledevice3 usbmux forward / iproxy). NO with
+// a reason when the port can't open.
 - (BOOL)start:(NSString *_Nullable *_Nullable)errorText;
 - (void)stop;
 @property (nonatomic, readonly, getter=isRunning) BOOL running;
-@property (nonatomic, readonly, nullable) NSString *address;   // http://192.168.1.20:8080/
+@property (nonatomic, readonly, nullable) NSString *address;   // http://192.168.1.20:8080/ or http://127.0.0.1:8080/
+// YES while the listener is bound to 127.0.0.1 because there is no Wi-Fi or
+// Hotspot address (USB/usbmuxd mode).
+@property (nonatomic, readonly) BOOL loopback;
 @property (nonatomic, readonly) NSString *user;
 @property (nonatomic, readonly) NSString *password;
 // Uploads (PUT from the page's Upload button or drag and drop) into the
