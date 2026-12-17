@@ -39,9 +39,9 @@ int main(void)
         for (NSString *name in names) {
             NSString *json = WQBackupJSONString(name);
             NSData *data = [json dataUsingEncoding:NSUTF8StringEncoding];
-            NSString *decoded = data ? [[NSString alloc] initWithData:[NSJSONSerialization JSONObjectWithData:data options:0 error:NULL]
-                                                             encoding:NSUTF8StringEncoding] : nil;
-            check(decoded && [decoded isEqualToString:name], [@"JSON round trip: " stringByAppendingString:name]);
+            id decoded = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+            check([decoded isKindOfClass:NSString.class] && [decoded isEqualToString:name],
+                  [@"JSON round trip: " stringByAppendingString:name]);
         }
         check([WQBackupJSONString(@"\x01") isEqualToString:@"\"\\u0001\""], @"control byte is escaped as JSON unicode");
         check([[WQBackupJSONString(@"a\nb") dataUsingEncoding:NSUTF8StringEncoding] length] == 6, @"newline uses the two-byte escape");

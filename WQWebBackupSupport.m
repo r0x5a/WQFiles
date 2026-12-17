@@ -40,7 +40,9 @@ static BOOL WQBackupValidComponents(NSString *path, BOOL allowTrailingSlash)
 {
     if (!path.length) return NO;
     if ([path hasPrefix:@"/"]) return NO;
-    if ([path rangeOfString:@"\0"].location != NSNotFound) return NO;
+    for (NSUInteger i = 0; i < path.length; i++) {
+        if ([path characterAtIndex:i] == 0) return NO;
+    }
     NSString *trimmed = path;
     if (allowTrailingSlash) {
         while (trimmed.length > 1 && [trimmed hasSuffix:@"/"]) {
