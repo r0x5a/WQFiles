@@ -1400,3 +1400,6 @@
 "This Folder" = "Šis aplankas";
 "Subfolders" = "Poaplankiai";
 "Search this folder and subfolders" = "Ieškoti šiame aplanke ir poaplankiuose";
+"Sharing “%@” over USB" = "Sharing “%@” over USB";
+"USB mode: on the computer, run `pymobiledevice3 usbmux forward 8080 %@` (or `iproxy 8080 %@`), then open the address above. Sharing stops when you close this screen or leave WQ Files." = "USB mode: on the computer, run `pymobiledevice3 usbmux forward 8080 %@` (or `iproxy 8080 %@`), then open the address above. Sharing stops when you close this screen or leave WQ Files.";
+"The connection is not encrypted: use it only over the USB cable and a computer you trust." = "The connection is not encrypted: use it only over the USB cable and a computer you trust.";
