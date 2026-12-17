@@ -15,6 +15,19 @@ if [[ "${WQ_ASAN:-0}" == "1" ]]; then
     export ASAN_OPTIONS="detect_leaks=0"
 fi
 
+# BLAKE3 is vendored as portable C for the backup API. Build its objects once
+# for the host tests (the test compile itself stays warning-clean).
+BLAKE3_FLAGS=(-DBLAKE3_USE_NEON=0 -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512)
+BLAKE3_HOST_OBJS=()
+for BLAKE3_SRC in blake3 blake3_dispatch blake3_portable; do
+    xcrun --sdk macosx clang -O2 -isysroot "$MAC_SDK" -Ithird_party/blake3 "${BLAKE3_FLAGS[@]}" \
+        -c "third_party/blake3/$BLAKE3_SRC.c" -o "$OUT/blake3-$BLAKE3_SRC.o" > "$OUT/blake3-$BLAKE3_SRC-build.log" 2>&1 || {
+            cat "$OUT/blake3-$BLAKE3_SRC-build.log" >&2
+            exit 1
+        }
+    BLAKE3_HOST_OBJS+=("$OUT/blake3-$BLAKE3_SRC.o")
+done
+
 # Every test program runs with a time limit (seconds; WQ_TEST_TIMEOUT
 # overrides), so one hung fixture can't stall the suite or build preflight.
 TEST_TIMEOUT=${WQ_TEST_TIMEOUT:-900}
@@ -104,6 +117,7 @@ compile_run WQHexViewerHelpersTests tests/WQHexViewerHelpersTests.m
 compile_run WQArchiveTests WQArchive.m WQLocalization.m tests/WQArchiveTests.m -lz
 compile_run WQSyntaxTests WQSyntax.m tests/WQSyntaxTests.m
 compile_run WQWebSupportTests tests/WQWebSupportTests.m
+compile_run WQWebBackupTests -Ithird_party/blake3 WQWebBackupSupport.m tests/WQWebBackupTests.m "${BLAKE3_HOST_OBJS[@]}"
 compile_run WQMediaStreamTests WQMediaStream.m WQLocalization.m tests/WQMediaStreamTests.m -framework AVFoundation -framework UniformTypeIdentifiers
 compile_run WQSQLiteSaveTests WQLocalization.m WQCore.m WQHotdog.m tests/WQSQLiteSaveTests.m -lsqlite3
 compile_run WQSQLiteSupportTests WQLocalization.m tests/WQSQLiteSupportTests.m -lsqlite3
@@ -143,14 +157,23 @@ if [[ "${WQ_SKIP_IOS_CHECK:-0}" != 1 ]]; then
     printf '\n== Strict iOS arm64 syntax/link checks ==\n'
     IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
     MIN_OS=$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' Info.plist)
-    SOURCES=(WQCore.m WQAccess.m WQScanTask.m WQLocalization.m WQLaunchServices.m WQUI.m WQSharing.m WQApps.m WQCache.m WQPlistEditor.m WQHexViewer.m WQSQLiteViewer.m WQSQLiteSave.m WQHealth.m WQTrash.m WQArchive.m WQSyntax.m WQMediaStream.m WQWebServer.m WQTheme.m WQInspector.m WQShortcuts.m WQCrash.m WQHotdog.m main.m)
-    FLAGS=(-fobjc-arc -fmodules "-fmodules-cache-path=$OUT/modules-ios" -arch arm64 "-miphoneos-version-min=$MIN_OS" -isysroot "$IOS_SDK" -Wall -Wextra -Werror -O2)
+    SOURCES=(WQCore.m WQAccess.m WQScanTask.m WQLocalization.m WQLaunchServices.m WQUI.m WQSharing.m WQApps.m WQCache.m WQPlistEditor.m WQHexViewer.m WQSQLiteViewer.m WQSQLiteSave.m WQHealth.m WQTrash.m WQArchive.m WQSyntax.m WQMediaStream.m WQWebServer.m WQWebBackupSupport.m WQTheme.m WQInspector.m WQShortcuts.m WQCrash.m WQHotdog.m main.m)
+    FLAGS=(-fobjc-arc -fmodules "-fmodules-cache-path=$OUT/modules-ios" -arch arm64 "-miphoneos-version-min=$MIN_OS" -isysroot "$IOS_SDK" -Wall -Wextra -Werror -O2 -Ithird_party/blake3)
+    BLAKE3_IOS_OBJS=()
+    for BLAKE3_SRC in blake3 blake3_dispatch blake3_portable; do
+        xcrun --sdk iphoneos clang -arch arm64 "-miphoneos-version-min=$MIN_OS" -isysroot "$IOS_SDK" -O2 -Ithird_party/blake3 \
+            "${BLAKE3_FLAGS[@]}" -c "third_party/blake3/$BLAKE3_SRC.c" -o "$OUT/ios-blake3-$BLAKE3_SRC.o" > "$OUT/ios-blake3-$BLAKE3_SRC.log" 2>&1 || {
+                cat "$OUT/ios-blake3-$BLAKE3_SRC.log" >&2
+                exit 1
+            }
+        BLAKE3_IOS_OBJS+=("$OUT/ios-blake3-$BLAKE3_SRC.o")
+    done
     xcrun --sdk iphoneos clang -fsyntax-only "${FLAGS[@]}" "${SOURCES[@]}" > "$OUT/ios-syntax.log" 2>&1 || {
         cat "$OUT/ios-syntax.log" >&2
         exit 1
     }
     xcrun --sdk iphoneos clang "${FLAGS[@]}" -framework UIKit -framework Foundation -framework Security -framework UniformTypeIdentifiers -framework JavaScriptCore -lsqlite3 -lz \
-        "${SOURCES[@]}" -o "$OUT/WQFiles-link-check" > "$OUT/ios-link.log" 2>&1 || {
+        "${SOURCES[@]}" "${BLAKE3_IOS_OBJS[@]}" -o "$OUT/WQFiles-link-check" > "$OUT/ios-link.log" 2>&1 || {
         cat "$OUT/ios-link.log" >&2
         exit 1
     }
@@ -165,7 +188,7 @@ if [[ "${WQ_SKIP_IOS_CHECK:-0}" != 1 ]]; then
     xcrun --sdk iphoneos clang "${FLAGS[@]}" -framework UIKit -framework Foundation -framework Security -framework UniformTypeIdentifiers -framework JavaScriptCore -lsqlite3 -lz \
         -weak_framework AppIntents -L "$IOS_SDK/usr/lib/swift" \
         -L "$(dirname "$(dirname "$(xcrun --sdk iphoneos --find swiftc)")")/lib/swift/iphoneos" \
-        "${SOURCES[@]}" "$OUT/WQShortcutsIntents.o" -o "$OUT/WQFiles-link-check-swift" > "$OUT/ios-link-swift.log" 2>&1 || {
+        "${SOURCES[@]}" "$OUT/WQShortcutsIntents.o" "${BLAKE3_IOS_OBJS[@]}" -o "$OUT/WQFiles-link-check-swift" > "$OUT/ios-link-swift.log" 2>&1 || {
         cat "$OUT/ios-link-swift.log" >&2
         exit 1
     }

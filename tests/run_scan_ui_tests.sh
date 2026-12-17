@@ -8,10 +8,17 @@ OUT=$(mktemp -d "$ROOT/.work/tests/ui.XXXXXX")
 APP="$OUT/WQScanUITests.app"
 mkdir -p "$APP"
 SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
-FLAGS=(-fobjc-arc -fmodules "-fmodules-cache-path=$OUT/modules" -target arm64-apple-ios15.0-simulator -isysroot "$SDK" -Wall -Wextra -Werror -O1)
+FLAGS=(-fobjc-arc -fmodules "-fmodules-cache-path=$OUT/modules" -target arm64-apple-ios15.0-simulator -isysroot "$SDK" -Wall -Wextra -Werror -O1 -Ithird_party/blake3)
+BLAKE3_FLAGS=(-DBLAKE3_USE_NEON=0 -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512)
+BLAKE3_OBJS=()
+for BLAKE3_SRC in blake3 blake3_dispatch blake3_portable; do
+    xcrun --sdk iphonesimulator clang -target arm64-apple-ios15.0-simulator -isysroot "$SDK" -O2 -Ithird_party/blake3 "${BLAKE3_FLAGS[@]}" \
+        -c "third_party/blake3/$BLAKE3_SRC.c" -o "$OUT/blake3-$BLAKE3_SRC.o"
+    BLAKE3_OBJS+=("$OUT/blake3-$BLAKE3_SRC.o")
+done
 xcrun --sdk iphonesimulator clang "${FLAGS[@]}" -Dmain=WQProductionMain -c main.m -o "$OUT/main.o"
 xcrun --sdk iphonesimulator clang "${FLAGS[@]}" -framework UIKit -framework Foundation -framework Security -framework UniformTypeIdentifiers -framework JavaScriptCore -lsqlite3 -lz \
-    WQCore.m WQAccess.m WQScanTask.m WQLocalization.m WQLaunchServices.m WQUI.m WQSharing.m WQApps.m WQCache.m WQPlistEditor.m WQHexViewer.m WQSQLiteViewer.m WQSQLiteSave.m WQHealth.m WQTrash.m WQArchive.m WQSyntax.m WQMediaStream.m WQWebServer.m WQTheme.m WQInspector.m WQShortcuts.m WQCrash.m WQHotdog.m tests/WQScanUITests.m "$OUT/main.o" -o "$APP/WQScanUITests"
+    WQCore.m WQAccess.m WQScanTask.m WQLocalization.m WQLaunchServices.m WQUI.m WQSharing.m WQApps.m WQCache.m WQPlistEditor.m WQHexViewer.m WQSQLiteViewer.m WQSQLiteSave.m WQHealth.m WQTrash.m WQArchive.m WQSyntax.m WQMediaStream.m WQWebServer.m WQWebBackupSupport.m WQTheme.m WQInspector.m WQShortcuts.m WQCrash.m WQHotdog.m tests/WQScanUITests.m "$OUT/main.o" "${BLAKE3_OBJS[@]}" -o "$APP/WQScanUITests"
 cat > "$APP/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>cz.kolbi.wqfiles.scan-tests</string><key>CFBundleExecutable</key><string>WQScanUITests</string><key>CFBundleName</key><string>WQ Scan Tests</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>1</string><key>CFBundleShortVersionString</key><string>1.0</string><key>MinimumOSVersion</key><string>15.0</string><key>LSRequiresIPhoneOS</key><true/><key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict><key>UILaunchScreen</key><dict/>

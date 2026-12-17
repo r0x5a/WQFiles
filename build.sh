@@ -137,12 +137,22 @@ xcrun --sdk iphoneos swiftc -target "$SWIFT_TARGET" -sdk "$SDK" -module-name WQF
     -Xfrontend -const-gather-protocols-file -Xfrontend "$OUT/appintents-protocols.json" \
     -c WQShortcuts.swift -o "$SWIFT_OBJECT"
 [[ -f "$SWIFT_OBJECT" && -f "$OUT/WQShortcutsIntents.swiftconstvalues" ]] || fail "swiftc wrote no Shortcuts object or constant values"
+# BLAKE3 is used by the backup API. Compile only the portable C implementation;
+# the iPhone's USB link is the bottleneck, so SIMD variants are unnecessary.
+BLAKE3_FLAGS=(-DBLAKE3_USE_NEON=0 -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512)
+BLAKE3_OBJS=()
+for BLAKE3_SRC in blake3 blake3_dispatch blake3_portable; do
+    xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min="$MINIMUM_IOS_VERSION" -isysroot "$SDK" \
+        -O2 -Ithird_party/blake3 "${BLAKE3_FLAGS[@]}" \
+        -c "third_party/blake3/$BLAKE3_SRC.c" -o "$OUT/blake3-$BLAKE3_SRC.o"
+    BLAKE3_OBJS+=("$OUT/blake3-$BLAKE3_SRC.o")
+done
 xcrun --sdk iphoneos clang -fobjc-arc -fmodules -fmodules-cache-path="$OUT/ModuleCache" -arch arm64 \
     -miphoneos-version-min="$MINIMUM_IOS_VERSION" \
-    -isysroot "$SDK" -Wall -Wextra -Werror -O2 ${WQ_EXTRA_CFLAGS:-} \
+    -isysroot "$SDK" -Wall -Wextra -Werror -O2 ${WQ_EXTRA_CFLAGS:-} -Ithird_party/blake3 \
     -framework UIKit -framework Foundation -framework Security -framework UniformTypeIdentifiers -framework JavaScriptCore \
     -weak_framework AppIntents \
-    WQCore.m WQAccess.m WQScanTask.m WQLocalization.m WQLaunchServices.m WQUI.m WQSharing.m WQApps.m WQCache.m WQPlistEditor.m WQHexViewer.m WQSQLiteViewer.m WQSQLiteSave.m WQHealth.m WQTrash.m WQArchive.m WQSyntax.m WQMediaStream.m WQWebServer.m WQTheme.m WQInspector.m WQShortcuts.m WQCrash.m WQHotdog.m main.m "$SWIFT_OBJECT" \
+    WQCore.m WQAccess.m WQScanTask.m WQLocalization.m WQLaunchServices.m WQUI.m WQSharing.m WQApps.m WQCache.m WQPlistEditor.m WQHexViewer.m WQSQLiteViewer.m WQSQLiteSave.m WQHealth.m WQTrash.m WQArchive.m WQSyntax.m WQMediaStream.m WQWebServer.m WQWebBackupSupport.m WQTheme.m WQInspector.m WQShortcuts.m WQCrash.m WQHotdog.m main.m "$SWIFT_OBJECT" "${BLAKE3_OBJS[@]}" \
     -L "$SDK/usr/lib/swift" -L "$SWIFT_COMPAT_LIBS" -Xlinker -rpath -Xlinker /usr/lib/swift -lsqlite3 -lz -o "$APP/WQFiles"
 LINKED_SDK=$(build_version_field sdk "$APP/WQFiles")
 LINKED_SDK_NUMBER=$(sdk_number "$LINKED_SDK") || fail "can't read the SDK the binary is linked with (vtool reported '$LINKED_SDK')"

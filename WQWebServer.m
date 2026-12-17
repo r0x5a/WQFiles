@@ -12,12 +12,14 @@
 
 #import "WQWebServer.h"
 #import "WQWebSupport.h"
+#import "WQWebBackupSupport.h"
 #import "WQAccess.h"
 #import "WQArchive.h"
 #import "WQLaunchServices.h"
 #import "WQLocalization.h"
 #import "WQUI.h"
 #import "WQTheme.h"
+#import <blake3.h>
 #import <UIKit/UIKit.h>
 #import <CoreImage/CoreImage.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -27,6 +29,8 @@
 #import <ifaddrs.h>
 #import <net/if.h>
 #import <netinet/in.h>
+#import <stdio.h>
+#import <stdlib.h>
 #import <sys/socket.h>
 #import <stdatomic.h>
 #import <sys/mount.h>
@@ -124,6 +128,15 @@ static const NSUInteger kWQWebMaxPerAddress = 8;
 // How long a request waits for the one ZIP that may be built at a time.
 static const CFTimeInterval kWQWebZipWaitSeconds = 120;
 
+// Backup API (/api/v1/*). All ranges and limits are part of protocol v1.
+static const NSUInteger kWQBackupMaxBody = 8 * 1024 * 1024;
+static const NSUInteger kWQBackupMaxFiles = 4096;
+static const NSUInteger kWQBackupMaxRanges = 8192;
+static const unsigned long long kWQBackupMaxRange = 8ULL * 1024 * 1024;
+static const unsigned long long kWQBackupMaxTotal = 1024ULL * 1024 * 1024;
+static const unsigned long long kWQBackupChunkSize = 4ULL * 1024 * 1024;
+static const size_t kWQBackupReadChunk = 256 * 1024;
+
 // Whether the other end has closed the connection. Looks without taking
 // anything: a request has been read in full when this is asked.
 static BOOL WQWebClientGone(int fd)
@@ -186,6 +199,182 @@ static BOOL WQWebSend(int fd, const void *bytes, size_t length)
         if (n <= 0) return NO;
         p += n;
         length -= (size_t)n;
+    }
+    return YES;
+}
+
+// Backup API request pieces.
+@interface WQBackupRange : NSObject
+@property (nonatomic) unsigned long long offset;
+@property (nonatomic) unsigned long long length;
+@property (nonatomic, copy, nullable) NSString *ifBlake3;
+@end
+@implementation WQBackupRange
+@end
+
+@interface WQBackupFileGroup : NSObject
+@property (nonatomic, copy) NSString *path;
+@property (nonatomic, copy) NSArray<WQBackupRange *> *ranges;
+@end
+@implementation WQBackupFileGroup
+@end
+
+// HTTP/1.1 chunked response body. JSON lines are buffered; payload bytes are
+// sent immediately, so a payload is never reordered behind a later event.
+@interface WQBackupChunkedWriter : NSObject {
+    int _fd;
+    NSMutableData *_buffer;
+    BOOL _started;
+    BOOL _failed;
+}
+- (instancetype)initWithFD:(int)fd;
+- (BOOL)flushBuffer;
+- (BOOL)startWithContentType:(NSString *)contentType;
+- (BOOL)writeJSONLine:(NSString *)line;
+- (BOOL)writeData:(const void *)bytes length:(NSUInteger)length;
+- (BOOL)finish;
+@end
+
+@implementation WQBackupChunkedWriter
+
+- (instancetype)initWithFD:(int)fd
+{
+    if ((self = [super init])) {
+        _fd = fd;
+        _buffer = [NSMutableData dataWithCapacity:64 * 1024];
+    }
+    return self;
+}
+
+- (BOOL)flushBuffer
+{
+    if (_failed) return NO;
+    if (!_buffer.length) return YES;
+    char head[32];
+    int n = snprintf(head, sizeof head, "%zx\r\n", (size_t)_buffer.length);
+    if (n <= 0 || !WQWebSend(_fd, head, (size_t)n) || !WQWebSend(_fd, _buffer.bytes, _buffer.length) ||
+        !WQWebSend(_fd, "\r\n", 2)) {
+        _failed = YES;
+        return NO;
+    }
+    [_buffer setLength:0];
+    return YES;
+}
+
+- (BOOL)startWithContentType:(NSString *)contentType
+{
+    if (_started) return !_failed;
+    NSString *head = [NSString stringWithFormat:
+        @"HTTP/1.1 200 OK\r\nContent-Type: %@\r\nCache-Control: no-store\r\n"
+         "X-Content-Type-Options: nosniff\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        contentType];
+    NSData *data = [head dataUsingEncoding:NSUTF8StringEncoding];
+    _started = YES;
+    if (!WQWebSend(_fd, data.bytes, data.length)) { _failed = YES; return NO; }
+    return YES;
+}
+
+- (BOOL)writeJSONLine:(NSString *)line
+{
+    if (_failed || !_started) return NO;
+    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data) return NO;
+    [_buffer appendData:data];
+    uint8_t newline = '\n';
+    [_buffer appendBytes:&newline length:1];
+    if (_buffer.length >= 64 * 1024) return [self flushBuffer];
+    return YES;
+}
+
+- (BOOL)writeData:(const void *)bytes length:(NSUInteger)length
+{
+    if (_failed || !_started) return NO;
+    if (!length) return YES;
+    if (![self flushBuffer]) return NO;
+    char head[32];
+    int n = snprintf(head, sizeof head, "%zx\r\n", (size_t)length);
+    if (n <= 0 || !WQWebSend(_fd, head, (size_t)n) || !WQWebSend(_fd, bytes, length) ||
+        !WQWebSend(_fd, "\r\n", 2)) {
+        _failed = YES;
+        return NO;
+    }
+    return YES;
+}
+
+- (BOOL)finish
+{
+    if (_failed || !_started) return NO;
+    if (![self flushBuffer]) return NO;
+    if (!WQWebSend(_fd, "0\r\n\r\n", 5)) { _failed = YES; return NO; }
+    return YES;
+}
+
+@end
+
+// Backup API state and formatting helpers.
+typedef struct {
+    unsigned long long entries, files, dirs, errors;
+} WQBackupScanCounts;
+
+static long long WQBackupTimeNS(struct timespec t)
+{
+    return (long long)t.tv_sec * 1000000000LL + (long long)t.tv_nsec;
+}
+
+static BOOL WQBackupSameTime(struct timespec a, struct timespec b)
+{
+    return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
+}
+
+static BOOL WQBackupSameStat(const struct stat *a, const struct stat *b)
+{
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_size == b->st_size &&
+           a->st_mode == b->st_mode && WQBackupSameTime(a->st_mtimespec, b->st_mtimespec) &&
+           WQBackupSameTime(a->st_ctimespec, b->st_ctimespec);
+}
+
+static NSString *WQBackupEntryFields(const struct stat *st, NSString *kind, NSString * _Nullable link)
+{
+    NSString *fields = [NSString stringWithFormat:
+        @"\"kind\":\"%@\",\"size\":%llu,\"mtime_ns\":\"%lld\",\"ctime_ns\":\"%lld\","
+         "\"ino\":\"%llu\",\"dev\":\"%llu\",\"mode\":%u",
+        kind, (unsigned long long)st->st_size, WQBackupTimeNS(st->st_mtimespec),
+        WQBackupTimeNS(st->st_ctimespec), (unsigned long long)st->st_ino,
+        (unsigned long long)st->st_dev, (unsigned)(st->st_mode & 07777)];
+    if (link) return [fields stringByAppendingFormat:@",\"link\":%@", WQBackupJSONString(link)];
+    return fields;
+}
+
+static NSString *WQBackupErrorJSON(BOOL withIndex, NSUInteger index, NSString * _Nullable path, NSString * _Nullable message)
+{
+    NSMutableString *line = [NSMutableString stringWithString:@"{\"t\":\"error\""];
+    if (withIndex) [line appendFormat:@",\"i\":%lu", (unsigned long)index];
+    [line appendFormat:@",\"path\":%@,\"message\":%@}", WQBackupJSONString(path ?: @""),
+                          WQBackupJSONString(message ?: @"")];
+    return line;
+}
+
+static BOOL WQBackupIsBlake3Hex(NSString *text)
+{
+    if (text.length != 64) return NO;
+    for (NSUInteger i = 0; i < 64; i++) {
+        unichar c = [text characterAtIndex:i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return NO;
+    }
+    return YES;
+}
+
+// Reads exactly `length` bytes at `offset`. A short read or an error returns
+// NO; the caller has already promised `length` bytes on the wire and must
+// abort that connection rather than continue a misaligned frame.
+static BOOL WQBackupReadAt(int fd, uint8_t *buffer, unsigned long long offset, size_t length)
+{
+    size_t done = 0;
+    while (done < length) {
+        ssize_t n = pread(fd, buffer + done, length - done, (off_t)(offset + done));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return NO;
+        done += (size_t)n;
     }
     return YES;
 }
@@ -531,9 +720,24 @@ static NSString *WQWebRealPath(NSString *path)
                      early:[buffer subdataWithRange:NSMakeRange(bodyStart, buffer.length - bodyStart)]];
         return;
     }
+    if ([method isEqualToString:@"POST"]) {
+        NSRange q = [target rangeOfString:@"?"];
+        NSString *apiTarget = q.location != NSNotFound ? [target substringToIndex:q.location] : target;
+        if (![apiTarget hasPrefix:@"/api/v1/"]) {
+            [self respond:fd status:405 type:@"text/plain" body:[@"Not allowed" dataUsingEncoding:NSUTF8StringEncoding]
+                     head:NO extra:@{@"Allow": @"GET, HEAD, PUT, POST"}];
+            return;
+        }
+        void (^log)(NSString *) = self.requestHandler;
+        if (log) dispatch_async(dispatch_get_main_queue(), ^{ log([@"POST " stringByAppendingString:apiTarget]); });
+        NSUInteger bodyStart = end.location + 4;
+        [self handleBackupPOST:fd target:apiTarget headers:headers
+                         early:[buffer subdataWithRange:NSMakeRange(bodyStart, buffer.length - bodyStart)]];
+        return;
+    }
     if (!isHead && ![method isEqualToString:@"GET"]) {
         [self respond:fd status:405 type:@"text/plain" body:[@"Not allowed" dataUsingEncoding:NSUTF8StringEncoding]
-                 head:NO extra:@{@"Allow": @"GET, HEAD, PUT"}];
+                 head:NO extra:@{@"Allow": @"GET, HEAD, PUT, POST"}];
         return;
     }
     NSString *query = @"";
@@ -545,6 +749,15 @@ static NSString *WQWebRealPath(NSString *path)
     NSString *line = [NSString stringWithFormat:@"%@ %@", method, target.stringByRemovingPercentEncoding ?: target];
     void (^log)(NSString *) = self.requestHandler;
     if (log) dispatch_async(dispatch_get_main_queue(), ^{ log(line); });
+
+    if ([target isEqualToString:@"/api/v1/info"]) {
+        [self handleBackupInfo:fd head:isHead];
+        return;
+    }
+    if ([target hasPrefix:@"/api/v1/"]) {
+        [self respondAPIError:fd status:404 code:@"not_found" message:@"Unknown endpoint"];
+        return;
+    }
 
     if ([target isEqualToString:@"/app.js"]) {
         [self respond:fd status:200 type:@"text/javascript; charset=utf-8" body:[kWQWebScript dataUsingEncoding:NSUTF8StringEncoding]
@@ -831,7 +1044,7 @@ static NSString *WQWebRealPath(NSString *path)
           extra:(nullable NSDictionary<NSString *, NSString *> *)extra
 {
     NSDictionary *reasons = @{@200: @"OK", @201: @"Created", @206: @"Partial Content", @411: @"Length Required", @507: @"Insufficient Storage", @302: @"Found", @400: @"Bad Request", @401: @"Unauthorized", @429: @"Too Many Requests", @503: @"Service Unavailable",
-                              @403: @"Forbidden", @404: @"Not Found", @405: @"Method Not Allowed", @416: @"Range Not Satisfiable",
+                              @403: @"Forbidden", @404: @"Not Found", @405: @"Method Not Allowed", @409: @"Conflict", @413: @"Payload Too Large", @416: @"Range Not Satisfiable",
                               @431: @"Request Header Fields Too Large", @500: @"Internal Server Error"};
     NSMutableString *h = [NSMutableString stringWithFormat:@"HTTP/1.1 %d %@\r\nContent-Type: %@\r\nContent-Length: %lu\r\n"
                           "Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
@@ -1326,6 +1539,430 @@ static NSString *WQWebTone(WQWebItem *item)
                                                                                            : WQLocalizedFormat(@"%lu items · read-only", (unsigned long)items.count))
                                                                          : WQLocalized(@"Read-only"))];
     return [self pageShellWithTitle:title body:body upload:uploadBase];
+}
+
+#pragma mark - Backup API
+
+- (void)respondAPIError:(int)fd status:(int)status code:(NSString *)code message:(NSString *)message
+{
+    NSDictionary *object = @{@"error": code ?: @"error", @"message": message ?: @""};
+    NSData *body = [NSJSONSerialization dataWithJSONObject:object options:0 error:NULL];
+    if (!body) body = [@"{\"error\":\"internal\",\"message\":\"could not encode error\"}" dataUsingEncoding:NSUTF8StringEncoding];
+    [self respond:fd status:status type:@"application/json" body:body head:NO extra:nil];
+}
+
+- (void)handleBackupInfo:(int)fd head:(BOOL)head
+{
+    NSDictionary *limits = @{@"max_body": @(kWQBackupMaxBody), @"max_files": @(kWQBackupMaxFiles),
+                             @"max_ranges": @(kWQBackupMaxRanges), @"max_range": @(kWQBackupMaxRange),
+                             @"max_total": @(kWQBackupMaxTotal)};
+    NSDictionary *info = @{@"api": @1, @"hash": @"blake3", @"chunk_size": @(kWQBackupChunkSize),
+                           @"share_title": _title ?: @"", @"share_kind": _entries ? @"virtual" : @"folder",
+                           @"read_only": @YES, @"limits": limits};
+    NSData *body = [NSJSONSerialization dataWithJSONObject:info options:0 error:NULL];
+    if (!body) {
+        [self respondAPIError:fd status:500 code:@"internal" message:@"Could not encode info"];
+        return;
+    }
+    [self respond:fd status:200 type:@"application/json" body:body head:head extra:nil];
+}
+
+// Reads a POST body only when Content-Length is present: request bodies are
+// small JSON documents and the client always sends their length. A status of 0
+// means the connection is gone and no HTTP response can be sent.
+- (NSData *)readBackupBody:(int)fd headers:(NSDictionary<NSString *, NSString *> *)headers early:(NSData *)early
+                    status:(int *)statusOut code:(NSString **)codeOut message:(NSString **)messageOut
+{
+    void (^fail)(int, NSString *, NSString *) = ^(int status, NSString *code, NSString *message) {
+        if (statusOut) *statusOut = status;
+        if (codeOut) *codeOut = code;
+        if (messageOut) *messageOut = message;
+    };
+    if (headers[@"transfer-encoding"].length) {
+        fail(400, @"unsupported_transfer", @"Transfer-Encoding is not supported");
+        return nil;
+    }
+    unsigned long long length = 0;
+    if (!WQWebParseUnsigned(headers[@"content-length"], &length)) {
+        fail(400, @"length_required", @"Content-Length is required");
+        return nil;
+    }
+    if (length > kWQBackupMaxBody) {
+        fail(413, @"too_large", @"Request body is too large");
+        return nil;
+    }
+    if ([headers[@"expect"].lowercaseString isEqualToString:@"100-continue"]) {
+        static const char cont[] = "HTTP/1.1 100 Continue\r\n\r\n";
+        if (!WQWebSend(fd, cont, sizeof cont - 1)) {
+            fail(0, @"connection", @"Connection closed");
+            return nil;
+        }
+    }
+    NSMutableData *body = [NSMutableData dataWithCapacity:(NSUInteger)length];
+    if (early.length) {
+        NSUInteger take = MIN(early.length, (NSUInteger)length);
+        [body appendBytes:early.bytes length:take];
+    }
+    if (body.length < length) {
+        uint8_t *scratch = malloc(kWQBackupReadChunk);
+        if (!scratch) {
+            fail(500, @"out_of_memory", @"Out of memory");
+            return nil;
+        }
+        while (body.length < length) {
+            size_t want = (size_t)MIN((unsigned long long)kWQBackupReadChunk, length - body.length);
+            ssize_t n = recv(fd, scratch, want, 0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            [body appendBytes:scratch length:(NSUInteger)n];
+        }
+        free(scratch);
+    }
+    if (body.length != length) {
+        fail(0, @"incomplete_body", @"Connection closed while reading the request");
+        return nil;
+    }
+    return body;
+}
+
+- (void)handleBackupPOST:(int)fd target:(NSString *)target headers:(NSDictionary<NSString *, NSString *> *)headers early:(NSData *)early
+{
+    int status = 400;
+    NSString *code = nil, *message = nil;
+    NSData *body = [self readBackupBody:fd headers:headers early:early status:&status code:&code message:&message];
+    if (!body) {
+        if (status) [self respondAPIError:fd status:status code:code ?: @"bad_request" message:message ?: @""];
+        return;
+    }
+    if ([target isEqualToString:@"/api/v1/scan"]) {
+        [self handleBackupScan:fd body:body];
+        return;
+    }
+    if ([target isEqualToString:@"/api/v1/stream"]) {
+        [self handleBackupStream:fd body:body];
+        return;
+    }
+    [self respondAPIError:fd status:404 code:@"not_found" message:@"Unknown endpoint"];
+}
+
+- (void)handleBackupScan:(int)fd body:(NSData *)body
+{
+    if (_entries) {
+        [self respondAPIError:fd status:409 code:@"not_folder" message:@"Share a folder, not a container list"];
+        return;
+    }
+    NSError *jsonError = nil;
+    id parsed = [NSJSONSerialization JSONObjectWithData:body options:0 error:&jsonError];
+    if (jsonError || ![parsed isKindOfClass:[NSDictionary class]]) {
+        [self respondAPIError:fd status:400 code:@"bad_json" message:@"Invalid JSON body"];
+        return;
+    }
+    id excludeValue = ((NSDictionary *)parsed)[@"exclude"];
+    if (!excludeValue || excludeValue == [NSNull null]) excludeValue = @[];
+    if (![excludeValue isKindOfClass:[NSArray class]]) {
+        [self respondAPIError:fd status:400 code:@"bad_exclude" message:@"exclude must be an array"];
+        return;
+    }
+    NSString *excludeError = nil;
+    NSArray<NSString *> *excludes = WQBackupNormalizedExcludes((NSArray *)excludeValue, &excludeError);
+    if (!excludes) {
+        [self respondAPIError:fd status:400 code:@"bad_exclude" message:excludeError ?: @"Invalid exclude"];
+        return;
+    }
+    struct stat rootStat;
+    if (!wq_stat(_root, &rootStat) || !S_ISDIR(rootStat.st_mode)) {
+        [self respondAPIError:fd status:404 code:@"share_unavailable" message:@"The shared folder is not available"];
+        return;
+    }
+    WQBackupChunkedWriter *writer = [[WQBackupChunkedWriter alloc] initWithFD:fd];
+    if (![writer startWithContentType:@"application/x-ndjson"]) return;
+    if (![writer writeJSONLine:@"{\"t\":\"start\",\"api\":1,\"hash\":\"blake3\"}"]) return;
+    WQBackupScanCounts counts = {0};
+    if (![self backupScanDirectory:_root relative:@"" expected:&rootStat excludes:excludes writer:writer counts:&counts]) return;
+    NSString *done = [NSString stringWithFormat:
+        @"{\"t\":\"done\",\"entries\":%llu,\"files\":%llu,\"dirs\":%llu,\"errors\":%llu}",
+        counts.entries, counts.files, counts.dirs, counts.errors];
+    if (![writer writeJSONLine:done]) return;
+    [writer finish];
+}
+
+// Walks one directory. Directories are opened through listShared so a symlink
+// swap can't lead outside the shared roots. Only S_ISDIR entries are recursed;
+// a symbolic link itself is emitted as kind "l" and never followed.
+- (BOOL)backupScanDirectory:(NSString *)dir relative:(NSString *)relative expected:(const struct stat *)expected
+                   excludes:(NSArray<NSString *> *)excludes writer:(WQBackupChunkedWriter *)writer
+                     counts:(WQBackupScanCounts *)counts
+{
+    NSString *listError = nil;
+    NSArray<NSString *> *names = [self listShared:dir expected:expected error:&listError];
+    if (!names) {
+        counts->errors++;
+        return [writer writeJSONLine:WQBackupErrorJSON(NO, 0, relative, listError ?: @"Cannot list this folder")];
+    }
+    for (NSString *name in names) {
+        @autoreleasepool {
+            if (!name.length || [name hasPrefix:kWQUploadStagePrefix]) continue;
+            NSString *rel = relative.length ? [relative stringByAppendingFormat:@"/%@", name] : name;
+            if (WQBackupPathExcluded(rel, excludes)) continue;
+            NSString *full = [dir stringByAppendingPathComponent:name];
+            struct stat st;
+            if (!wq_stat(full, &st)) {
+                counts->errors++;
+                NSString *reason = [NSString stringWithFormat:@"stat: %@", [NSString stringWithUTF8String:strerror(errno)] ?: @"failed"];
+                if (![writer writeJSONLine:WQBackupErrorJSON(NO, 0, rel, reason)]) return NO;
+                continue;
+            }
+            NSString *kind = S_ISREG(st.st_mode) ? @"f" : S_ISDIR(st.st_mode) ? @"d" : S_ISLNK(st.st_mode) ? @"l" : @"o";
+            NSString *link = nil;
+            if (S_ISLNK(st.st_mode)) {
+                char target[PATH_MAX];
+                ssize_t n = readlink(full.fileSystemRepresentation, target, sizeof target - 1);
+                if (n > 0) {
+                    target[n] = '\0';
+                    link = [[NSString alloc] initWithBytes:target length:(NSUInteger)n encoding:NSUTF8StringEncoding] ?: @"";
+                } else {
+                    link = @"";
+                }
+            }
+            NSString *line = [NSString stringWithFormat:@"{\"t\":\"entry\",\"path\":%@,%@}",
+                              WQBackupJSONString(rel), WQBackupEntryFields(&st, kind, link)];
+            if (![writer writeJSONLine:line]) return NO;
+            counts->entries++;
+            if (S_ISDIR(st.st_mode)) {
+                counts->dirs++;
+                if (![self backupScanDirectory:full relative:rel expected:&st excludes:excludes writer:writer counts:counts]) return NO;
+            } else if (S_ISREG(st.st_mode)) {
+                counts->files++;
+            }
+        }
+    }
+    return YES;
+}
+
+- (NSArray<WQBackupFileGroup *> *)backupParseGroups:(NSData *)body status:(int *)statusOut code:(NSString **)codeOut message:(NSString **)messageOut
+{
+    int status = 400;
+    NSString *code = @"bad_request", *message = @"Bad request";
+    NSArray<WQBackupFileGroup *> *groups = nil;
+    do {
+        NSError *jsonError = nil;
+        id parsed = [NSJSONSerialization JSONObjectWithData:body options:0 error:&jsonError];
+        if (jsonError || ![parsed isKindOfClass:[NSDictionary class]]) {
+            code = @"bad_json"; message = @"Invalid JSON body"; break;
+        }
+        id filesValue = ((NSDictionary *)parsed)[@"files"];
+        if (![filesValue isKindOfClass:[NSArray class]]) {
+            code = @"bad_request"; message = @"files must be an array"; break;
+        }
+        NSArray *files = filesValue;
+        if (files.count > kWQBackupMaxFiles) {
+            status = 413; code = @"too_many_files"; message = @"Too many file groups"; break;
+        }
+        NSMutableArray<WQBackupFileGroup *> *out = [NSMutableArray arrayWithCapacity:files.count];
+        unsigned long long totalBytes = 0, totalRanges = 0;
+        BOOL bad = NO;
+        for (id fileValue in files) {
+            if (![fileValue isKindOfClass:[NSDictionary class]]) {
+                code = @"bad_request"; message = @"A file group must be an object"; bad = YES; break;
+            }
+            NSDictionary *fileDict = fileValue;
+            NSString *path = fileDict[@"path"];
+            if (![path isKindOfClass:[NSString class]] || !WQBackupValidRelativePath(path)) {
+                code = @"bad_path"; message = @"Invalid relative path"; bad = YES; break;
+            }
+            id rangesValue = fileDict[@"ranges"];
+            if (![rangesValue isKindOfClass:[NSArray class]]) {
+                code = @"bad_request"; message = @"ranges must be an array"; bad = YES; break;
+            }
+            NSArray *rawRanges = rangesValue;
+            if (rawRanges.count > kWQBackupMaxRanges || totalRanges + rawRanges.count > kWQBackupMaxRanges) {
+                status = 413; code = @"too_many_ranges"; message = @"Too many ranges"; bad = YES; break;
+            }
+            NSMutableArray<WQBackupRange *> *ranges = [NSMutableArray arrayWithCapacity:rawRanges.count];
+            for (id rangeValue in rawRanges) {
+                if (![rangeValue isKindOfClass:[NSDictionary class]]) {
+                    code = @"bad_request"; message = @"A range must be an object"; bad = YES; break;
+                }
+                NSDictionary *rangeDict = rangeValue;
+                id offValue = rangeDict[@"offset"], lenValue = rangeDict[@"length"];
+                unsigned long long offset = 0, length = 0;
+                if (![offValue isKindOfClass:[NSNumber class]] || ![lenValue isKindOfClass:[NSNumber class]] ||
+                    !WQWebParseUnsigned([(NSNumber *)offValue stringValue], &offset) ||
+                    !WQWebParseUnsigned([(NSNumber *)lenValue stringValue], &length) || length == 0) {
+                    code = @"bad_range"; message = @"Invalid range offset or length"; bad = YES; break;
+                }
+                if (length > kWQBackupMaxRange) {
+                    status = 413; code = @"range_too_large"; message = @"Range is too large"; bad = YES; break;
+                }
+                if (offset > ULLONG_MAX - length) {
+                    code = @"bad_range"; message = @"Range overflows"; bad = YES; break;
+                }
+                if (length > kWQBackupMaxTotal || totalBytes > kWQBackupMaxTotal - length) {
+                    status = 413; code = @"too_large"; message = @"Requested bytes exceed the limit"; bad = YES; break;
+                }
+                totalBytes += length;
+                id ifValue = rangeDict[@"if_blake3"];
+                NSString *ifHash = nil;
+                if (ifValue && ifValue != [NSNull null]) {
+                    if (![ifValue isKindOfClass:[NSString class]] || !WQBackupIsBlake3Hex(ifValue)) {
+                        code = @"bad_hash"; message = @"if_blake3 must be 64 hex characters"; bad = YES; break;
+                    }
+                    ifHash = [(NSString *)ifValue lowercaseString];
+                }
+                WQBackupRange *range = [WQBackupRange new];
+                range.offset = offset;
+                range.length = length;
+                range.ifBlake3 = ifHash;
+                [ranges addObject:range];
+            }
+            if (bad) break;
+            WQBackupFileGroup *group = [WQBackupFileGroup new];
+            group.path = path;
+            group.ranges = ranges;
+            [out addObject:group];
+            totalRanges += rawRanges.count;
+        }
+        if (bad) break;
+        groups = out;
+        status = 0;
+    } while (0);
+    if (!groups) {
+        if (statusOut) *statusOut = status;
+        if (codeOut) *codeOut = code;
+        if (messageOut) *messageOut = message;
+    }
+    return groups;
+}
+
+- (void)handleBackupStream:(int)fd body:(NSData *)body
+{
+    if (_entries) {
+        [self respondAPIError:fd status:409 code:@"not_folder" message:@"Share a folder, not a container list"];
+        return;
+    }
+    int status = 400;
+    NSString *code = nil, *message = nil;
+    NSArray<WQBackupFileGroup *> *groups = [self backupParseGroups:body status:&status code:&code message:&message];
+    if (!groups) {
+        [self respondAPIError:fd status:status code:code ?: @"bad_request" message:message ?: @""];
+        return;
+    }
+    WQBackupChunkedWriter *writer = [[WQBackupChunkedWriter alloc] initWithFD:fd];
+    if (![writer startWithContentType:@"application/x-wq-stream"]) return;
+    if (![writer writeJSONLine:@"{\"t\":\"start\",\"api\":1,\"hash\":\"blake3\"}"]) return;
+    NSMutableData *scratch = [NSMutableData dataWithLength:kWQBackupReadChunk];
+    if (!scratch) return;
+    unsigned long long rangesSent = 0, bytesSent = 0, same = 0;
+    NSUInteger index = 0;
+    for (WQBackupFileGroup *group in groups) {
+        @autoreleasepool {
+            if (![self backupStreamGroup:group index:index writer:writer scratch:scratch
+                                  ranges:&rangesSent bytes:&bytesSent same:&same]) return;
+        }
+        index++;
+    }
+    NSString *done = [NSString stringWithFormat:
+        @"{\"t\":\"done\",\"groups\":%lu,\"ranges\":%llu,\"bytes\":%llu,\"same\":%llu}",
+        (unsigned long)groups.count, rangesSent, bytesSent, same];
+    if (![writer writeJSONLine:done]) return;
+    [writer finish];
+}
+
+// One file group. Returns NO when the connection/framing must be abandoned;
+// a file-level problem that happens before the file header is written is
+// reported with an error event and the stream continues (YES).
+- (BOOL)backupStreamGroup:(WQBackupFileGroup *)group index:(NSUInteger)index
+                   writer:(WQBackupChunkedWriter *)writer scratch:(NSMutableData *)scratch
+                   ranges:(unsigned long long *)rangesSent bytes:(unsigned long long *)bytesSent
+                     same:(unsigned long long *)sameCount
+{
+    NSArray<NSString *> *components = [group.path componentsSeparatedByString:@"/"];
+    struct stat resolved = {0};
+    NSString *path = [self resolve:components stat:&resolved];
+    if (!path || !S_ISREG(resolved.st_mode)) {
+        return [writer writeJSONLine:WQBackupErrorJSON(YES, index, group.path, @"File is not available")];
+    }
+    int file = wq_open_for_reading(path);
+    struct stat st = {0};
+    BOOL opened = file >= 0 && fstat(file, &st) == 0 && S_ISREG(st.st_mode) &&
+                  st.st_dev == resolved.st_dev && st.st_ino == resolved.st_ino && [self isInsideShared:file];
+    if (!opened) {
+        if (file >= 0) close(file);
+        return [writer writeJSONLine:WQBackupErrorJSON(YES, index, group.path, @"File changed or could not be opened")];
+    }
+    if (st.st_size < 0) {
+        close(file);
+        return [writer writeJSONLine:WQBackupErrorJSON(YES, index, group.path, @"Invalid file size")];
+    }
+    unsigned long long size = (unsigned long long)st.st_size;
+    for (WQBackupRange *range in group.ranges) {
+        if (range.offset > size || range.length > size - range.offset) {
+            close(file);
+            return [writer writeJSONLine:WQBackupErrorJSON(YES, index, group.path, @"Range is outside the file")];
+        }
+    }
+    NSString *fileLine = [NSString stringWithFormat:@"{\"t\":\"file\",\"i\":%lu,\"path\":%@,%@}",
+                          (unsigned long)index, WQBackupJSONString(group.path), WQBackupEntryFields(&st, @"f", nil)];
+    if (![writer writeJSONLine:fileLine]) { close(file); return NO; }
+    uint8_t *scratchBytes = scratch.mutableBytes;
+    for (WQBackupRange *range in group.ranges) {
+        if (range.ifBlake3.length) {
+            size_t length = (size_t)range.length;
+            NSMutableData *large = length > scratch.length ? [NSMutableData dataWithLength:length] : nil;
+            uint8_t *buffer = large ? large.mutableBytes : scratchBytes;
+            if (!WQBackupReadAt(file, buffer, range.offset, length)) { close(file); return NO; }
+            NSString *hash = WQBackupBlake3Hex(buffer, length);
+            if ([hash isEqualToString:range.ifBlake3]) {
+                NSString *sameLine = [NSString stringWithFormat:
+                    @"{\"t\":\"same\",\"offset\":%llu,\"length\":%llu,\"blake3\":\"%@\"}", range.offset, range.length, hash];
+                if (![writer writeJSONLine:sameLine]) { close(file); return NO; }
+                (*sameCount)++;
+            } else {
+                NSString *head = [NSString stringWithFormat:
+                    @"{\"t\":\"range\",\"offset\":%llu,\"length\":%llu}", range.offset, range.length];
+                if (![writer writeJSONLine:head]) { close(file); return NO; }
+                size_t sent = 0;
+                while (sent < length) {
+                    size_t n = MIN((size_t)kWQBackupReadChunk, length - sent);
+                    if (![writer writeData:buffer + sent length:n]) { close(file); return NO; }
+                    sent += n;
+                }
+                NSString *end = [NSString stringWithFormat:
+                    @"{\"t\":\"end\",\"offset\":%llu,\"length\":%llu,\"blake3\":\"%@\"}", range.offset, range.length, hash];
+                if (![writer writeJSONLine:end]) { close(file); return NO; }
+                (*rangesSent)++;
+                *bytesSent += range.length;
+            }
+        } else {
+            NSString *head = [NSString stringWithFormat:
+                @"{\"t\":\"range\",\"offset\":%llu,\"length\":%llu}", range.offset, range.length];
+            if (![writer writeJSONLine:head]) { close(file); return NO; }
+            blake3_hasher hasher;
+            blake3_hasher_init(&hasher);
+            unsigned long long done = 0;
+            while (done < range.length) {
+                size_t want = (size_t)MIN((unsigned long long)kWQBackupReadChunk, range.length - done);
+                if (!WQBackupReadAt(file, scratchBytes, range.offset + done, want)) { close(file); return NO; }
+                blake3_hasher_update(&hasher, scratchBytes, want);
+                if (![writer writeData:scratchBytes length:want]) { close(file); return NO; }
+                done += want;
+            }
+            uint8_t digest[BLAKE3_OUT_LEN];
+            blake3_hasher_finalize(&hasher, digest, sizeof digest);
+            NSString *hash = WQBackupHex(digest, sizeof digest);
+            NSString *end = [NSString stringWithFormat:
+                @"{\"t\":\"end\",\"offset\":%llu,\"length\":%llu,\"blake3\":\"%@\"}", range.offset, range.length, hash];
+            if (![writer writeJSONLine:end]) { close(file); return NO; }
+            (*rangesSent)++;
+            *bytesSent += range.length;
+        }
+    }
+    struct stat after = {0};
+    BOOL stable = fstat(file, &after) == 0 && WQBackupSameStat(&st, &after);
+    close(file);
+    NSString *endLine = [NSString stringWithFormat:
+        @"{\"t\":\"file_end\",\"i\":%lu,\"stable\":%@}", (unsigned long)index, stable ? @"true" : @"false"];
+    return [writer writeJSONLine:endLine];
 }
 
 @end
