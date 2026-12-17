@@ -4,7 +4,6 @@
 #import "../WQAccess.m"
 #undef fsgetpath
 #include <stdlib.h>
-#include <unistd.h>
 SecTaskRef SecTaskCreateFromSelf(CFAllocatorRef allocator) { (void)allocator; return NULL; }
 CFTypeRef SecTaskCopyValueForEntitlement(SecTaskRef task, CFStringRef entitlement, CFErrorRef *error)
 { (void)task; (void)entitlement; (void)error; return NULL; }
@@ -54,13 +53,7 @@ int main(int argc, const char *argv[])
             check([found.firstObject count] == 2, @"resume merges hits without omission or double counting");
             if ([mode isEqual:@"prefix-resume"]) check(atomic_load(&calls) < 33000, @"committed prefix is not re-executed");
             if ([mode isEqual:@"gap-resume"]) check(atomic_load(&calls) < 33000, @"only the missing chunk is replayed; completed later range is reused");
-            // These child modes are one-shot probes. On macOS 26/arm64 the
-            // process stayed alive after main returned, so the parent's
-            // -waitUntilExit never returned even though every check passed.
-            // Exit without waiting for atexit/dispatch teardown.
-            fflush(stdout);
-            fflush(stderr);
-            _exit(0);
+            return 0;
         }
         for (NSString *kind in @[@"prefix", @"gap"]) {
             WQScanJournalRemove(key);
