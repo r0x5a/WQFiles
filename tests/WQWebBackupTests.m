@@ -39,7 +39,7 @@ int main(void)
         for (NSString *name in names) {
             NSString *json = WQBackupJSONString(name);
             NSData *data = [json dataUsingEncoding:NSUTF8StringEncoding];
-            id decoded = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+            id decoded = data ? [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingAllowFragments error:NULL] : nil;
             check([decoded isKindOfClass:NSString.class] && [decoded isEqualToString:name],
                   [@"JSON round trip: " stringByAppendingString:name]);
         }
@@ -51,7 +51,8 @@ int main(void)
             check(WQBackupValidRelativePath(good), [@"valid path: " stringByAppendingString:good]);
         for (NSString *bad in @[@"", @"/tmp", @"tmp/", @"a//b", @"a/./b", @"a/../b", @".wq-upload-1", @"a/.wq-upload-x"])
             check(!WQBackupValidRelativePath(bad), [@"refused path: " stringByAppendingString:bad]);
-        check(!WQBackupValidRelativePath([NSString stringWithFormat:@"a%cb", 0]), @"NUL in a path is refused");
+        unichar nulPath[] = {'a', 0, 'b'};
+        check(!WQBackupValidRelativePath([NSString stringWithCharacters:nulPath length:3]), @"NUL in a path is refused");
 
         // Exclude normalization and prefix matching.
         NSString *error = nil;
