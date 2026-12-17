@@ -16,8 +16,13 @@ concurrency:
 jobs:
   build:
     name: Build iOS IPA (macOS, Xcode)
-    runs-on: macos-latest
+    # macOS 15 + Xcode 26.3 matches the environment the upstream author builds
+    # on (and avoids the heavily contended macos-26 arm64 pool). The binary is
+    # stamped to the newer SDK by build.sh.
+    runs-on: macos-15
     timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -60,10 +65,13 @@ jobs:
 
   preflight:
     name: Host preflight tests (non-blocking)
+    # Keep pushes fast: one macOS runner request (build) only. Run the host
+    # suite from a pull request or manually. The macOS 26 runner hangs in
+    # WQScanInodeCheckpointTests after all its assertions pass; CI skips that
+    # one fixture so the other tests still report.
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     timeout-minutes: 30
-    # The macOS 26 runner hangs in WQScanInodeCheckpointTests after all its
-    # assertions pass. Keep the test signal visible without blocking the IPA.
     continue-on-error: true
     env:
       WQ_TEST_TIMEOUT: 300
