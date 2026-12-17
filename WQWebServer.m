@@ -379,6 +379,14 @@ static BOOL WQBackupReadAt(int fd, uint8_t *buffer, unsigned long long offset, s
     return YES;
 }
 
+static void WQBackupSetFailure(int *statusOut, NSString **codeOut, NSString **messageOut,
+                               int status, NSString *code, NSString *message)
+{
+    if (statusOut) *statusOut = status;
+    if (codeOut) *codeOut = code;
+    if (messageOut) *messageOut = message;
+}
+
 @interface WQWebItem : NSObject
 @property (nonatomic, copy) NSString *name, *path;
 @property (nonatomic, copy, nullable) NSString *label;
@@ -1573,28 +1581,23 @@ static NSString *WQWebTone(WQWebItem *item)
 - (NSData *)readBackupBody:(int)fd headers:(NSDictionary<NSString *, NSString *> *)headers early:(NSData *)early
                     status:(int *)statusOut code:(NSString **)codeOut message:(NSString **)messageOut
 {
-    void (^fail)(int, NSString *, NSString *) = ^(int status, NSString *code, NSString *message) {
-        if (statusOut) *statusOut = status;
-        if (codeOut) *codeOut = code;
-        if (messageOut) *messageOut = message;
-    };
     if (headers[@"transfer-encoding"].length) {
-        fail(400, @"unsupported_transfer", @"Transfer-Encoding is not supported");
+        WQBackupSetFailure(statusOut, codeOut, messageOut, 400, @"unsupported_transfer", @"Transfer-Encoding is not supported");
         return nil;
     }
     unsigned long long length = 0;
     if (!WQWebParseUnsigned(headers[@"content-length"], &length)) {
-        fail(400, @"length_required", @"Content-Length is required");
+        WQBackupSetFailure(statusOut, codeOut, messageOut, 400, @"length_required", @"Content-Length is required");
         return nil;
     }
     if (length > kWQBackupMaxBody) {
-        fail(413, @"too_large", @"Request body is too large");
+        WQBackupSetFailure(statusOut, codeOut, messageOut, 413, @"too_large", @"Request body is too large");
         return nil;
     }
     if ([headers[@"expect"].lowercaseString isEqualToString:@"100-continue"]) {
         static const char cont[] = "HTTP/1.1 100 Continue\r\n\r\n";
         if (!WQWebSend(fd, cont, sizeof cont - 1)) {
-            fail(0, @"connection", @"Connection closed");
+            WQBackupSetFailure(statusOut, codeOut, messageOut, 0, @"connection", @"Connection closed");
             return nil;
         }
     }
@@ -1606,7 +1609,7 @@ static NSString *WQWebTone(WQWebItem *item)
     if (body.length < length) {
         uint8_t *scratch = malloc(kWQBackupReadChunk);
         if (!scratch) {
-            fail(500, @"out_of_memory", @"Out of memory");
+            WQBackupSetFailure(statusOut, codeOut, messageOut, 500, @"out_of_memory", @"Out of memory");
             return nil;
         }
         while (body.length < length) {
@@ -1619,7 +1622,7 @@ static NSString *WQWebTone(WQWebItem *item)
         free(scratch);
     }
     if (body.length != length) {
-        fail(0, @"incomplete_body", @"Connection closed while reading the request");
+        WQBackupSetFailure(statusOut, codeOut, messageOut, 0, @"incomplete_body", @"Connection closed while reading the request");
         return nil;
     }
     return body;
